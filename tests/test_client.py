@@ -32,13 +32,46 @@ def _ext_stats():
     }
 
 
+def _sample_records(account_id=2, seats=4):
+    records = []
+    for idx, delta in enumerate((80, -45, 120)):
+        players = [
+            {
+                "accountId": account_id,
+                "nickname": "目标玩家",
+                "level": 10402,
+                "score": 35000 + delta * 100,
+                "gradingScore": delta,
+            }
+        ]
+        for other in range(1, seats):
+            players.append(
+                {
+                    "accountId": 9000 + other,
+                    "nickname": f"对手{other}",
+                    "level": 10401,
+                    "score": 25000 - other * 1000,
+                    "gradingScore": -10,
+                }
+            )
+        records.append(
+            {
+                "uuid": f"game-{idx}",
+                "endTime": 1_700_000_000_000 + (3 - idx) * 1000,
+                "players": players,
+            }
+        )
+    return records
+
+
 class FakeClient(MajsoulApiClient):
     """Route fake responses by URL so 三麻/四麻 and both stat endpoints work."""
 
-    def __init__(self, *, search=None, seats=4):
+    def __init__(self, *, search=None, seats=4, records=None):
         super().__init__(cache_ttl=600, max_cache_entries=2)
         self.search = search
         self.seats = seats
+        self.records = records
         self.calls = 0
 
     async def _request_json(self, url):
@@ -47,6 +80,11 @@ class FakeClient(MajsoulApiClient):
             if self.search is None:
                 raise AssertionError("unexpected search call")
             return self.search
+        if "player_records" in url:
+            if self.records is not None:
+                return self.records
+            target_id = self.search[-1]["id"] if self.search else 1
+            return _sample_records(account_id=target_id, seats=self.seats)
         if "player_extended_stats" in url:
             return _ext_stats()
         if "player_stats" in url:
@@ -81,6 +119,25 @@ def test_query_three_player_uses_pl3_and_three_ranks():
         assert stats.seats == 3
         assert len(stats.rank_rates) == 3
         assert "三麻" in stats.to_text()
+
+    asyncio.run(run())
+
+
+def test_query_pt_history_orders_chronologically_and_uses_cache():
+    async def run():
+        client = FakeClient(search=[{"id": 2, "nickname": "目标玩家"}])
+        first = await client.query_pt_history("目标玩家", limit=20)
+        second = await client.query_pt_history("目标玩家", limit=20)
+        assert first == second
+        assert first.count == 3
+        assert first.net_pt == 155
+        # Records were returned newest-first; PtHistory must sort oldest-first.
+        assert [r.end_time for r in first.records] == sorted(
+            r.end_time for r in first.records
+        )
+        assert first.cumulative_pts == (0, 120, 75, 155)
+        assert "目标玩家" in first.to_text()
+        assert client.calls == 2  # search + player_records
 
     asyncio.run(run())
 

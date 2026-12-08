@@ -1,9 +1,11 @@
 import json
 
+import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
+from .chart import render_pt_chart
 from .majsoul_client import (
     InvalidNickname,
     MajsoulApiClient,
@@ -11,7 +13,7 @@ from .majsoul_client import (
     PlayerNotFound,
     RemoteServiceError,
 )
-from .models import DataFormatError, PlayerStats
+from .models import DataFormatError, PlayerStats, PtHistory
 from .utils import bounded_int, clean_persona, extract_paipu_id
 
 
@@ -87,6 +89,52 @@ class MajsoulPlugin(Star):
         stats, error = await self._query_player(nickname, three_player=True)
         yield event.plain_result(error or stats.to_text())
 
+    @filter.command("查PT", alias={"查pt", "pt走势", "PT走势"})
+    async def query_pt_cmd(
+        self, event: AstrMessageEvent, nickname: str, count: int = 50
+    ):
+        """查询指定玩家的四麻 PT 走势图。"""
+        async for result in self._reply_pt_chart(
+            event, nickname, three_player=False, limit=count
+        ):
+            yield result
+
+    @filter.command("查三麻PT", alias={"查三麻pt", "三麻pt走势", "三麻PT走势"})
+    async def query_sanma_pt_cmd(
+        self, event: AstrMessageEvent, nickname: str, count: int = 50
+    ):
+        """查询指定玩家的三麻 PT 走势图。"""
+        async for result in self._reply_pt_chart(
+            event, nickname, three_player=True, limit=count
+        ):
+            yield result
+
+    async def _reply_pt_chart(
+        self,
+        event: AstrMessageEvent,
+        nickname: str,
+        *,
+        three_player: bool,
+        limit: int,
+    ):
+        clamped = bounded_int(limit, 50, 5, 100)
+        history, error = await self._query_pt_history(
+            nickname, three_player=three_player, limit=clamped
+        )
+        if error:
+            yield event.plain_result(error)
+            return
+        assert history is not None
+        try:
+            png_bytes = render_pt_chart(history)
+        except Exception as exc:
+            logger.warning("Failed to render PT chart: %s", exc)
+            yield event.plain_result(history.to_text())
+            return
+        yield event.chain_result(
+            [Comp.Plain(history.to_text()), Comp.Image.fromBytes(png_bytes)]
+        )
+
     @filter.command("查谱")
     async def analyze_paipu_cmd(self, event: AstrMessageEvent, paipu_input: str):
         """提取雀魂牌谱链接中的牌谱 ID。"""
@@ -105,13 +153,36 @@ class MajsoulPlugin(Star):
     async def majsoul_help(self, event: AstrMessageEvent):
         """显示插件指令说明。"""
         yield event.plain_result(
-            "雀魂助手 2.1\n"
-            "/查雀魂 <完整昵称>  查询公开四麻战绩\n"
-            "/查三麻 <完整昵称>  查询公开三麻战绩\n"
-            "/查谱 <链接或ID>    提取牌谱 ID\n"
+            "雀魂助手 2.2\n"
+            "/查雀魂 <完整昵称>          查询公开四麻战绩\n"
+            "/查三麻 <完整昵称>          查询公开三麻战绩\n"
+            "/查PT <完整昵称> [场数]     生成四麻 PT 走势图（默认 50 场）\n"
+            "/查三麻PT <完整昵称> [场数] 生成三麻 PT 走势图（默认 50 场）\n"
+            "/查谱 <链接或ID>            提取牌谱 ID\n"
             "战绩含段位、一至四位率、放铳率、和牌率、立直率等数据。\n"
             "也可以在对话中直接让模型查询雀魂战绩。"
         )
+
+    async def _query_pt_history(
+        self, nickname: str, *, three_player: bool = False, limit: int = 50
+    ) -> tuple[PtHistory | None, str | None]:
+        try:
+            return (
+                await self.client.query_pt_history(
+                    nickname, three_player=three_player, limit=limit
+                ),
+                None,
+            )
+        except InvalidNickname as exc:
+            return None, str(exc)
+        except PlayerNotFound:
+            return None, "没有找到该玩家的公开对局记录，请检查昵称是否完整。"
+        except MultiplePlayersFound as exc:
+            choices = "、".join(exc.candidates)
+            return None, f"找到多个相似昵称：{choices}。请使用更完整的昵称查询。"
+        except (RemoteServiceError, DataFormatError) as exc:
+            logger.warning("Majsoul PT history query failed: %s", exc)
+            return None, "外部战绩服务暂时不可用，请稍后重试。"
 
     async def _query_player(
         self, nickname: str, *, three_player: bool = False

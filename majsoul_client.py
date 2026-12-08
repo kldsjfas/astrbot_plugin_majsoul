@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from .models import DataFormatError, PlayerCandidate, PlayerStats
+from .models import DataFormatError, PlayerCandidate, PlayerStats, PtHistory
 
 
 class InvalidNickname(ValueError):
@@ -32,7 +32,7 @@ class RemoteServiceError(RuntimeError):
 
 @dataclass(slots=True)
 class _CacheEntry:
-    value: PlayerStats
+    value: Any
     expires_at: float
 
 
@@ -57,7 +57,7 @@ class MajsoulApiClient:
         self.max_cache_entries = max_cache_entries
         self._session: aiohttp.ClientSession | None = None
         self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
-        self._inflight: dict[str, asyncio.Task[PlayerStats]] = {}
+        self._inflight: dict[str, asyncio.Task[Any]] = {}
 
     async def close(self) -> None:
         if self._session and not self._session.closed:
@@ -94,6 +94,44 @@ class MajsoulApiClient:
             raise PlayerNotFound
         self._set_cached(key, stats)
         return stats
+
+    async def query_pt_history(
+        self,
+        nickname: str,
+        *,
+        three_player: bool = False,
+        limit: int = 50,
+    ) -> PtHistory:
+        nickname = self._normalize_nickname(nickname)
+        clamped_limit = max(5, min(100, int(limit)))
+        game_type = "pl3" if three_player else "pl4"
+        key = f"pt:{game_type}:{clamped_limit}:{nickname.casefold()}"
+        cached = self._get_cached(key)
+        if isinstance(cached, PtHistory):
+            return cached
+
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(
+                self._query_pt_and_cache(key, nickname, game_type, clamped_limit)
+            )
+            self._inflight[key] = task
+        try:
+            return await task
+        finally:
+            if self._inflight.get(key) is task and task.done():
+                self._inflight.pop(key, None)
+
+    async def _query_pt_and_cache(
+        self, key: str, nickname: str, game_type: str, limit: int
+    ) -> PtHistory:
+        candidates = await self.search_players(nickname, game_type)
+        player = self._select_player(nickname, candidates)
+        history = await self.fetch_pt_history(player, game_type, limit=limit)
+        if history.count <= 0:
+            raise PlayerNotFound
+        self._set_cached(key, history)
+        return history
 
     async def search_players(
         self, nickname: str, game_type: str = "pl4"
@@ -137,6 +175,27 @@ class MajsoulApiClient:
             three_player=game_type == "pl3",
         )
 
+    async def fetch_pt_history(
+        self,
+        player: PlayerCandidate,
+        game_type: str = "pl4",
+        *,
+        limit: int = 50,
+    ) -> PtHistory:
+        mode = self.MODE_QUERY[game_type]
+        url = (
+            f"{self.BASE_URL}/{game_type}/player_records/"
+            f"{player.account_id}/{self.END_TIME}/{self.START_TIME}"
+            f"?limit={limit}&mode={mode}&descending=true"
+        )
+        payload = await self._request_json(url)
+        return PtHistory.from_payloads(
+            player.nickname,
+            player.account_id,
+            payload,
+            three_player=game_type == "pl3",
+        )
+
     async def _request_json(self, url: str) -> Any:
         session = await self._get_session()
         last_error: Exception | None = None
@@ -176,7 +235,7 @@ class MajsoulApiClient:
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
                 headers={
-                    "User-Agent": "AstrBot-Majsoul-Plugin/2.1.0",
+                    "User-Agent": "AstrBot-Majsoul-Plugin/2.2.0",
                     "Referer": "https://amae-koromo.com/",
                 },
             )
@@ -216,7 +275,7 @@ class MajsoulApiClient:
         except (TypeError, ValueError):
             return float(2**attempt)
 
-    def _get_cached(self, key: str) -> PlayerStats | None:
+    def _get_cached(self, key: str) -> Any | None:
         entry = self._cache.get(key)
         if entry is None:
             return None
@@ -226,7 +285,7 @@ class MajsoulApiClient:
         self._cache.move_to_end(key)
         return entry.value
 
-    def _set_cached(self, key: str, value: PlayerStats) -> None:
+    def _set_cached(self, key: str, value: Any) -> None:
         now = time.monotonic()
         expired = [
             cache_key

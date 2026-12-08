@@ -220,3 +220,171 @@ class PlayerStats:
             lines.append("　".join(tail))
 
         return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class MatchRecord:
+    uuid: str
+    end_time: int
+    rank: int
+    score: int
+    grading_score: int
+    level_name: str = ""
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: Any,
+        account_id: int | str,
+        *,
+        seats: int = 4,
+    ) -> "MatchRecord":
+        if not isinstance(payload, dict):
+            raise DataFormatError("Invalid match record")
+        players = payload.get("players")
+        if not isinstance(players, list) or not players:
+            raise DataFormatError("Missing match players")
+
+        target_id = str(account_id)
+        parsed_players: list[tuple[int, int, dict[str, Any]]] = []
+        target_index: int | None = None
+        for idx, item in enumerate(players):
+            if not isinstance(item, dict):
+                raise DataFormatError("Invalid player entry in record")
+            score = _optional_int(item.get("score"))
+            if score is None:
+                raise DataFormatError("Invalid player score in record")
+            parsed_players.append((score, idx, item))
+            if str(item.get("accountId", "")) == target_id:
+                target_index = idx
+
+        if target_index is None:
+            raise DataFormatError("Target player not found in match record")
+
+        # Sort by score descending; original seat index breaks ties.
+        ordered = sorted(parsed_players, key=lambda entry: (-entry[0], entry[1]))
+        rank = next(
+            position + 1
+            for position, (_, idx, _) in enumerate(ordered)
+            if idx == target_index
+        )
+        rank = max(1, min(seats, rank))
+        target_entry = players[target_index]
+        grading_score = _optional_int(target_entry.get("gradingScore"))
+        if grading_score is None:
+            grading_score = 0
+        score_val = _optional_int(target_entry.get("score")) or 0
+        end_time = _optional_int(payload.get("endTime")) or 0
+        return cls(
+            uuid=str(payload.get("uuid") or ""),
+            end_time=end_time,
+            rank=rank,
+            score=score_val,
+            grading_score=grading_score,
+            level_name=_level_name_from(target_entry.get("level")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PtHistory:
+    nickname: str
+    records: tuple[MatchRecord, ...]
+    three_player: bool = False
+
+    @property
+    def seats(self) -> int:
+        return 3 if self.three_player else 4
+
+    @property
+    def count(self) -> int:
+        return len(self.records)
+
+    @property
+    def current_level(self) -> str:
+        for record in reversed(self.records):
+            if record.level_name:
+                return record.level_name
+        return ""
+
+    @property
+    def cumulative_pts(self) -> tuple[int, ...]:
+        total = 0
+        points = [0]
+        for record in self.records:
+            total += record.grading_score
+            points.append(total)
+        return tuple(points)
+
+    @property
+    def net_pt(self) -> int:
+        return sum(record.grading_score for record in self.records)
+
+    @property
+    def avg_rank(self) -> float:
+        if not self.records:
+            return 0.0
+        return sum(record.rank for record in self.records) / len(self.records)
+
+    @property
+    def rank_counts(self) -> tuple[int, ...]:
+        counts = [0] * self.seats
+        for record in self.records:
+            if 1 <= record.rank <= self.seats:
+                counts[record.rank - 1] += 1
+        return tuple(counts)
+
+    @property
+    def recent_ranks(self) -> str:
+        tail = self.records[-10:]
+        return "-".join(str(record.rank) for record in tail)
+
+    @classmethod
+    def from_payloads(
+        cls,
+        nickname: str,
+        account_id: int | str,
+        payload: Any,
+        *,
+        three_player: bool = False,
+    ) -> "PtHistory":
+        if not isinstance(payload, list):
+            raise DataFormatError("Invalid records payload")
+        seats = 3 if three_player else 4
+        parsed: list[MatchRecord] = []
+        for item in payload:
+            try:
+                parsed.append(MatchRecord.from_payload(item, account_id, seats=seats))
+            except DataFormatError:
+                continue
+        # Ensure chronological order (oldest -> newest) for the trend chart.
+        parsed.sort(key=lambda record: record.end_time)
+        return cls(
+            nickname=nickname,
+            records=tuple(parsed),
+            three_player=three_player,
+        )
+
+    def to_text(self) -> str:
+        mode = "三麻" if self.three_player else "四麻"
+        title = f"【雀魂{mode} PT 走势】{self.nickname}"
+        if self.current_level:
+            title += f"　{self.current_level}"
+        sign = "+" if self.net_pt > 0 else ""
+        pts = self.cumulative_pts
+        peak = max(pts)
+        trough = min(pts)
+        rank_summary = " / ".join(
+            f"{index + 1}位 {count}" for index, count in enumerate(self.rank_counts)
+        )
+        return "\n".join(
+            [
+                title,
+                (
+                    f"近 {self.count} 场净变动：{sign}{self.net_pt} PT"
+                    f"　均顺：{self.avg_rank:.2f}"
+                ),
+                f"区间峰值：{peak:+d} PT　谷值：{trough:+d} PT",
+                f"顺位分布：{rank_summary}",
+                f"近期顺位（旧→新）：{self.recent_ranks}",
+            ]
+        )
